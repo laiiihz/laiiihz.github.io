@@ -8,12 +8,18 @@ import '../styles/global.css';
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#1e6e99" id="meta-theme-color" />
+    <meta name="color-scheme" content="light dark" id="meta-color-scheme" />
+    <meta name="theme-color" content="#e9f0f6" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#06090c" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#e9f0f6" id="meta-theme-color" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" id="meta-apple-status-bar" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>laiiihz</title>
     <script is:inline>
       (() => {
         const key = 'laiiihz-theme';
+        const chromeColors = { light: '#e9f0f6', dark: '#06090c' };
         let theme = 'light';
         try {
           const saved = localStorage.getItem(key);
@@ -27,11 +33,22 @@ import '../styles/global.css';
             theme = 'dark';
           }
         }
-        document.documentElement.dataset.theme = theme;
-        const meta = document.getElementById('meta-theme-color');
-        if (meta) {
-          meta.setAttribute('content', theme === 'dark' ? '#071426' : '#1e6e99');
+        const color = chromeColors[theme];
+        const root = document.documentElement;
+        root.dataset.theme = theme;
+        root.style.colorScheme = theme;
+        root.style.backgroundColor = color;
+        const metaScheme = document.getElementById('meta-color-scheme');
+        if (metaScheme) {
+          metaScheme.setAttribute('content', theme);
         }
+        const metaApple = document.getElementById('meta-apple-status-bar');
+        if (metaApple) {
+          metaApple.setAttribute('content', theme === 'dark' ? 'black-translucent' : 'default');
+        }
+        document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => {
+          meta.setAttribute('content', color);
+        });
       })();
     </script>
   </head>
@@ -42,6 +59,21 @@ import '../styles/global.css';
     <main class="viewport-stage">
       <aside class="glass-panel" id="glass-panel" aria-label="laiiihz">
         <header class="panel-header">
+          <nav class="panel-links" aria-label="Links">
+            <a
+              class="icon-link"
+              href="https://github.com/laiiihz"
+              target="_blank"
+              rel="me noopener noreferrer"
+              aria-label="GitHub"
+              title="GitHub"
+            >
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 1C5.923 1 1 5.923 1 12c0 4.867 3.149 8.979 7.521 10.436.55.096.756-.233.756-.522 0-.262-.013-1.128-.013-2.049-2.764.509-3.479-.674-3.699-1.292-.124-.317-.66-1.293-1.127-1.554-.385-.207-.936-.715-.014-.729.866-.014 1.485.797 1.691 1.128.99 1.663 2.571 1.196 3.204.907.096-.715.385-1.196.701-1.471-2.448-.275-5.005-1.224-5.005-5.432 0-1.196.426-2.186 1.128-2.956-.111-.275-.496-1.402.11-2.915 0 0 .921-.288 3.024 1.128a10.193 10.193 0 0 1 2.75-.371c.936 0 1.871.123 2.75.371 2.104-1.43 3.025-1.128 3.025-1.128.605 1.513.221 2.64.111 2.915.701.77 1.127 1.747 1.127 2.956 0 4.222-2.571 5.157-5.019 5.432.399.344.743 1.004.743 2.035 0 1.471-.014 2.654-.014 3.025 0 .289.206.632.756.522C19.851 20.979 23 16.854 23 12c0-6.077-4.922-11-11-11Z" />
+              </svg>
+            </a>
+          </nav>
+
           <div class="theme-toggle" role="group" aria-label="Switch color theme">
             <span class="theme-toggle-thumb" aria-hidden="true"></span>
             <button
@@ -86,11 +118,20 @@ import '../styles/global.css';
       import { createShorelineScene } from '../scripts/shorelineScene';
       import { EffectLayer } from '../scripts/effectLayer';
       import { createBrandStretchController } from '../scripts/brandStretch';
+      import { createFluidCursorController } from '../scripts/fluidCursor';
       import type { EffectSettings } from '../scripts/effectTypes';
 
       const STORAGE_KEY = 'laiiihz-theme';
+      const CHROME_THEME_COLORS = {
+        light: '#e9f0f6',
+        dark: '#06090c',
+      } as const;
       const root = document.documentElement;
-      const metaTheme = document.getElementById('meta-theme-color');
+      const metaThemeTags = Array.from(
+        document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'),
+      );
+      const metaColorScheme = document.getElementById('meta-color-scheme');
+      const metaAppleStatusBar = document.getElementById('meta-apple-status-bar');
       const oceanCanvas = document.getElementById('ocean-canvas') as HTMLCanvasElement | null;
       const effectCanvas = document.getElementById('effect-canvas') as HTMLCanvasElement | null;
       const glassPanel = document.getElementById('glass-panel');
@@ -102,6 +143,8 @@ import '../styles/global.css';
 
       let currentTheme: 'light' | 'dark' =
         root.dataset.theme === 'dark' ? 'dark' : 'light';
+      let forceSceneFrame = false;
+      let lastSceneMs = performance.now();
 
       // Curated ASCII aesthetic:
       // - Light mode: luminous daylight veil (mask 86) + crisp dark-ink ocean & sand ASCII (shadows)
@@ -117,7 +160,13 @@ import '../styles/global.css';
       };
 
       const shoreline = oceanCanvas
-        ? createShorelineScene(oceanCanvas, currentTheme === 'dark')
+        ? createShorelineScene(oceanCanvas, currentTheme === 'dark', {
+            onInteraction: () => {
+              if (performance.now() - lastSceneMs >= 20) {
+                forceSceneFrame = true;
+              }
+            },
+          })
         : null;
 
       const effectLayer =
@@ -141,19 +190,41 @@ import '../styles/global.css';
           ? createBrandStretchController(brandWrap, brandName)
           : null;
 
+      const fluidCursor = createFluidCursorController();
+
       const reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      const coarsePointerMq = window.matchMedia('(pointer: coarse)');
+
       shoreline?.setReducedMotion(reducedMotionMq.matches);
       brandStretch?.setReducedMotion(reducedMotionMq.matches);
+      fluidCursor?.setReducedMotion(reducedMotionMq.matches);
       reducedMotionMq.addEventListener('change', (e) => {
         shoreline?.setReducedMotion(e.matches);
         brandStretch?.setReducedMotion(e.matches);
+        fluidCursor?.setReducedMotion(e.matches);
+      });
+      coarsePointerMq.addEventListener('change', () => {
+        onResize();
       });
 
       function applyTheme(next: 'light' | 'dark', persist: boolean): void {
         currentTheme = next;
+        const chromeColor = CHROME_THEME_COLORS[next];
         root.dataset.theme = next;
-        if (metaTheme) {
-          metaTheme.setAttribute('content', next === 'dark' ? '#071426' : '#1e6e99');
+        root.style.colorScheme = next;
+        root.style.backgroundColor = chromeColor;
+        document.body.style.backgroundColor = chromeColor;
+        if (metaColorScheme) {
+          metaColorScheme.setAttribute('content', next);
+        }
+        if (metaAppleStatusBar) {
+          metaAppleStatusBar.setAttribute(
+            'content',
+            next === 'dark' ? 'black-translucent' : 'default',
+          );
+        }
+        for (const meta of metaThemeTags) {
+          meta.setAttribute('content', chromeColor);
         }
         for (const btn of buttons) {
           btn.setAttribute('aria-pressed', String(btn.dataset.setTheme === next));
@@ -165,6 +236,7 @@ import '../styles/global.css';
 
         shoreline?.setTheme(isDark);
         effectLayer?.setTheme(isDark);
+        forceSceneFrame = true;
 
         if (persist) {
           try {
@@ -196,30 +268,56 @@ import '../styles/global.css';
         applyTheme(e.matches ? 'dark' : 'light', false);
       });
 
-      // Single unified 60fps loop synchronizing Three.js shoreline + ASCII EffectLayer.
+      // Scene rendering (Three.js shoreline + ASCII/frosted-glass EffectLayer) idles at 15fps
+      // for low power consumption, and boosts smoothly to 30fps while interactive touch/pointer
+      // waves are propagating so ocean interaction feels immediate and fluid on mobile.
+      const IDLE_SCENE_FPS = 15;
+      const ACTIVE_SCENE_FPS = 30;
+      const IDLE_SCENE_STEP_MS = 1000 / IDLE_SCENE_FPS;
+      const IDLE_SCENE_MIN_INTERVAL_MS = IDLE_SCENE_STEP_MS - 4;
+      const ACTIVE_SCENE_MIN_INTERVAL_MS = 1000 / ACTIVE_SCENE_FPS - 4;
+
       let rafId = 0;
-      let lastMs = performance.now();
+      let lastUiMs = performance.now();
+      lastSceneMs = lastUiMs;
 
       function tick(nowMs: number): void {
         rafId = window.requestAnimationFrame(tick);
-        const dt = Math.min(Math.max((nowMs - lastMs) * 0.001, 0.001), 0.05);
-        lastMs = nowMs;
 
-        if (shoreline) {
-          shoreline.step(dt);
-          shoreline.render();
+        const uiDt = Math.min(Math.max((nowMs - lastUiMs) * 0.001, 0.001), 0.05);
+        lastUiMs = nowMs;
+        brandStretch?.step(uiDt);
+        fluidCursor?.step(uiDt);
+
+        const elapsedSceneMs = nowMs - lastSceneMs;
+        const interactiveScene =
+          !reducedMotionMq.matches && Boolean(shoreline?.hasActiveInteraction());
+        const minIntervalMs = interactiveScene
+          ? ACTIVE_SCENE_MIN_INTERVAL_MS
+          : IDLE_SCENE_MIN_INTERVAL_MS;
+
+        if (forceSceneFrame || elapsedSceneMs >= minIntervalMs) {
+          const sceneDt = Math.min(Math.max(elapsedSceneMs * 0.001, 0.001), 0.12);
+          lastSceneMs = nowMs;
+          forceSceneFrame = false;
+
+          if (shoreline) {
+            shoreline.step(sceneDt);
+            shoreline.render();
+          }
+          if (effectLayer) {
+            effectLayer.step(sceneDt);
+            effectLayer.renderFrame();
+          }
         }
-        if (effectLayer) {
-          effectLayer.step(dt);
-          effectLayer.renderFrame();
-        }
-        brandStretch?.step(dt);
       }
 
       function onResize(): void {
         shoreline?.resize();
         effectLayer?.syncLayout();
         brandStretch?.resize();
+        fluidCursor?.resize();
+        forceSceneFrame = true;
       }
 
       function onVisibilityChange(): void {
@@ -229,12 +327,17 @@ import '../styles/global.css';
             rafId = 0;
           }
         } else if (!rafId) {
-          lastMs = performance.now();
+          const now = performance.now();
+          lastUiMs = now;
+          lastSceneMs = now - IDLE_SCENE_STEP_MS;
+          forceSceneFrame = true;
           rafId = window.requestAnimationFrame(tick);
         }
       }
 
       window.addEventListener('resize', onResize, { passive: true });
+      window.addEventListener('orientationchange', onResize, { passive: true });
+      window.visualViewport?.addEventListener('resize', onResize, { passive: true });
       document.addEventListener('visibilitychange', onVisibilityChange);
 
       if (shoreline) {
@@ -247,7 +350,10 @@ import '../styles/global.css';
       window.addEventListener('pagehide', () => {
         if (rafId) window.cancelAnimationFrame(rafId);
         window.removeEventListener('resize', onResize);
+        window.removeEventListener('orientationchange', onResize);
+        window.visualViewport?.removeEventListener('resize', onResize);
         document.removeEventListener('visibilitychange', onVisibilityChange);
+        fluidCursor?.destroy();
         brandStretch?.destroy();
         effectLayer?.destroy();
         shoreline?.destroy();

@@ -5,18 +5,29 @@ import {
   Scene,
   ShaderMaterial,
   Vector2,
+  Vector3,
+  Vector4,
   WebGLRenderer,
 } from 'three';
 
 const LOOP_DURATION_SEC = 16.0;
 const MAX_SOURCE_DIM = 800;
 const MAX_SOURCE_DPR = 1.15;
+const MOBILE_MAX_SOURCE_DIM = 640;
+const MOBILE_MAX_SOURCE_DPR = 1.0;
+
+const MAX_RIPPLES = 10;
+const MAX_TOUCHES = 4;
+const RIPPLE_MAX_AGE_SEC = 3.4;
 
 const SHORELINE_VERT = /* glsl */ `
   precision highp float;
 
   uniform float uPhase; // 0 .. 2*PI strictly periodic loop phase
   uniform float uTime01; // 0 .. 1 loop progress
+  uniform vec4 uRipplesPosAge[${MAX_RIPPLES}];   // (x, z, ageSec, strength)
+  uniform vec4 uRipplesVelKind[${MAX_RIPPLES}];  // (dirX, dirZ, speedNorm, kind)
+  uniform vec4 uTouchPoints[${MAX_TOUCHES}];     // (x, z, strength, speedNorm)
 
   varying vec2 vWorldXZ;
   varying float vShoreD;
@@ -74,7 +85,39 @@ const SHORELINE_VERT = /* glsl */ `
     float w2 = exp(sin(p2) - 1.0) * 0.15 * smoothstep(0.4, 2.6, shoreD);
     float w3 = exp(sin(p3) - 1.0) * 0.07 * smoothstep(0.8, 3.2, shoreD);
 
-    float waterLift = (w1 + w2 + w3) * seaMask;
+    // Interactive touch/pointer wave elevation on the mesh.
+    float touchLift = 0.0;
+    float interactMask = smoothstep(-1.4, 0.25, shoreD);
+    if (interactMask > 0.005) {
+      for (int i = 0; i < ${MAX_RIPPLES}; i++) {
+        vec4 rp = uRipplesPosAge[i];
+        if (rp.w <= 0.001 || rp.z < 0.0) continue;
+        vec4 rv = uRipplesVelKind[i];
+        vec2 d = worldPos.xz - rp.xy;
+        float dist = length(d) + 1e-4;
+        float radius = 0.20 + rp.z * (2.25 + rv.z * 0.75) / (1.0 + rp.z * 0.14);
+        float band = 0.62 + rp.z * 0.30;
+        float dr = dist - radius;
+        if (abs(dr) > band * 3.0) continue;
+        float env = smoothstep(0.0, 0.045, rp.z) * exp(-rp.z * 0.92) * exp(-(dr * dr) / (band * band));
+        float kFreq = mix(5.6, 4.2, clamp(rp.z * 0.35, 0.0, 1.0));
+        touchLift += cos(dr * kFreq - 0.65) * env * rp.w * 0.24;
+      }
+      for (int i = 0; i < ${MAX_TOUCHES}; i++) {
+        vec4 tp = uTouchPoints[i];
+        if (tp.z <= 0.005) continue;
+        vec2 d = worldPos.xz - tp.xy;
+        float r2 = dot(d, d);
+        if (r2 > 6.0) continue;
+        float r = sqrt(r2 + 1e-4);
+        float dip = -exp(-r2 * 4.2) * 0.18 * tp.z;
+        float collar = exp(-pow((r - 0.56) * 2.2, 2.0)) * 0.16 * tp.z;
+        touchLift += dip + collar;
+      }
+      touchLift = clamp(touchLift, -0.35, 0.45) * interactMask;
+    }
+
+    float waterLift = (w1 + w2 + w3) * seaMask + touchLift;
     float surfaceY = max(bedH, waterLift * 0.92 - 0.05);
 
     // Slight horizontal Gerstner crest curl toward shore.
@@ -95,11 +138,13 @@ const SHORELINE_VERT = /* glsl */ `
 const SHORELINE_FRAG = /* glsl */ `
   precision highp float;
 
-  uniform float uPhase;          // 0 .. 2*PI strictly periodic
-  uniform float uTime01;         // 0 .. 1 strictly periodic
-  uniform float uTheme;          // 0.0 = light sunlit day, 1.0 = dark moonlit night
-  uniform vec2 uPointerXZ;       // world XZ of pointer ripple
-  uniform float uPointerStrength;
+  uniform float uPhase;                          // 0 .. 2*PI strictly periodic
+  uniform float uTime01;                         // 0 .. 1 strictly periodic
+  uniform float uTheme;                          // 0.0 = light sunlit day, 1.0 = dark moonlit night
+  uniform float uTouchClock;                     // continuous seconds for capillary shimmer
+  uniform vec4 uRipplesPosAge[${MAX_RIPPLES}];   // (x, z, ageSec, strength)
+  uniform vec4 uRipplesVelKind[${MAX_RIPPLES}];  // (dirX, dirZ, speedNorm, kind)
+  uniform vec4 uTouchPoints[${MAX_TOUCHES}];     // (x, z, strength, speedNorm)
 
   varying vec2 vWorldXZ;
   varying float vShoreD;
@@ -187,18 +232,145 @@ const SHORELINE_FRAG = /* glsl */ `
       0.28 * sin(along * 0.38 + 0.45) +
       0.13 * cos(along * 0.82 - 1.15);
 
-    // Subtle interactive cursor ripple on the open sea.
-    float ptrRipple = 0.0;
-    vec2 ptrGrad = vec2(0.0);
-    if (uPointerStrength > 0.005 && shoreD > -0.3) {
-      vec2 pd = xz - uPointerXZ;
-      float pr2 = dot(pd, pd);
-      float pr = sqrt(pr2 + 1e-4);
-      float pEnv = exp(-pr2 * 0.38) * uPointerStrength * smoothstep(-0.3, 0.5, shoreD);
-      float pArg = pr * 4.4 - 6.0 * uPhase;
-      ptrRipple = sin(pArg) * 0.08 * pEnv;
-      ptrGrad = (pd / pr) * (cos(pArg) * 0.35 * pEnv);
+    // --- Interactive Touch & Pointer Ocean Waves (Multi-touch + Expanding Packets) ---
+    float touchWaveH = 0.0;
+    vec2 touchGrad = vec2(0.0);
+    float touchFoamRaw = 0.0;
+    float touchCrestGlow = 0.0;
+    float touchSwashPush = 0.0;
+
+    // Only evaluate near or seaward of the high-water beach line.
+    if (shoreD > -2.6) {
+      // 1. Expanding dispersive wave packets & directional drag wakes.
+      for (int i = 0; i < ${MAX_RIPPLES}; i++) {
+        vec4 rp = uRipplesPosAge[i];
+        if (rp.w <= 0.001 || rp.z < 0.0) continue;
+
+        vec4 rv = uRipplesVelKind[i];
+        float age = rp.z;
+        float strength = rp.w;
+        float speedNorm = rv.z;
+        float isWake = rv.w;
+
+        vec2 d = xz - rp.xy;
+        float dist2 = dot(d, d);
+        float radius = 0.20 + age * (2.25 + speedNorm * 0.75) / (1.0 + age * 0.14);
+        float band = 0.60 + age * 0.30;
+        float maxReach = radius + band * 2.8;
+        if (dist2 > maxReach * maxReach) continue;
+
+        float dist = sqrt(dist2 + 1e-4);
+        vec2 radDir = d / dist;
+        float dr = dist - radius;
+
+        // Directional bias for drag/swipe wakes: amplified bow wave & lateral shoulders.
+        float dirBias = 1.0;
+        if (speedNorm > 0.05) {
+          float align = dot(radDir, rv.xy);
+          float crossV = abs(radDir.x * rv.y - radDir.y * rv.x);
+          dirBias = mix(
+            0.72 + 0.48 * clamp(align * 0.65 + 0.5, 0.0, 1.0),
+            0.55 + 0.55 * clamp(align * 0.75 + 0.35, 0.0, 1.0) + 0.35 * crossV,
+            isWake
+          );
+        }
+
+        float invBand2 = 1.0 / (band * band);
+        float ringEnv = exp(-(dr * dr) * invBand2);
+        float lifeEnv = smoothstep(0.0, 0.045, age) * exp(-age * 0.92);
+        float amp = strength * lifeEnv * ringEnv * dirBias;
+
+        // Dispersive concentric wave train inside the expanding packet.
+        float kFreq = mix(5.8, 4.3, clamp(age * 0.35, 0.0, 1.0));
+        float phase = dr * kFreq - 0.65;
+        float cP = cos(phase);
+        float sP = sin(phase);
+
+        float h = cP * amp * 0.36;
+        float dhdr = (-kFreq * sP - 2.0 * dr * invBand2 * cP) * amp * 0.32;
+
+        touchWaveH += h;
+        touchGrad += radDir * dhdr;
+
+        // Backlit crest energy on raised ring ridges.
+        touchCrestGlow += max(h, 0.0) * 1.45;
+
+        // Aerated white splash lace on impact + frothy ring crest + lacy wake filaments.
+        float splashCore = exp(-dist2 * 2.4) * exp(-age * 4.6) * strength * mix(0.46, 0.20, isWake);
+        float ringCap = smoothstep(0.08, 0.30, h) * exp(-age * 0.72) * (0.58 + 0.24 * speedNorm);
+        float wakeTrail = isWake * exp(-dist2 * 1.75) * exp(-age * 2.1) * strength * (0.22 + 0.24 * speedNorm);
+        touchFoamRaw += splashCore + ringCap + wakeTrail;
+
+        // Local swash surge push when tapping or swiping toward the shoreline.
+        float shoreProx = exp(-dist2 * 0.22) * smoothstep(3.2, 0.0, shoreD);
+        if (shoreProx > 0.01) {
+          float shoreward = speedNorm > 0.05 ? dot(rv.xy, -nSea) * speedNorm : 0.35;
+          touchSwashPush += shoreProx * strength * lifeEnv * (0.28 + 0.68 * shoreward);
+        }
+      }
+
+      // 2. Live multi-touch finger contact meniscus & instant bow collar.
+      for (int i = 0; i < ${MAX_TOUCHES}; i++) {
+        vec4 tp = uTouchPoints[i];
+        if (tp.z <= 0.005) continue;
+
+        vec2 d = xz - tp.xy;
+        float r2 = dot(d, d);
+        if (r2 > 9.0) continue;
+
+        float r = sqrt(r2 + 1e-4);
+        vec2 radDir = d / r;
+
+        float dipEnv = exp(-r2 * 4.2);
+        float dip = -dipEnv * 0.26 * tp.z;
+
+        float collarDelta = r - 0.56;
+        float collarEnv = exp(-collarDelta * collarDelta * 5.2);
+        float collar = collarEnv * (0.30 + 0.22 * tp.w) * tp.z;
+
+        float shimEnv = exp(-r2 * 1.05);
+        float shimArg = r * 7.2 - uTouchClock * 9.5;
+        float shimmer = sin(shimArg) * shimEnv * 0.12 * tp.z;
+
+        touchWaveH += dip + collar + shimmer;
+
+        float dDip = 8.4 * r * dipEnv * 0.26 * tp.z;
+        float dCollar = -10.4 * collarDelta * collar;
+        float dShim = cos(shimArg) * 7.2 * shimEnv * 0.12 * tp.z;
+        touchGrad += radDir * (dDip + dCollar + dShim);
+
+        // Tactile frothy bow collar around the indented fingertip meniscus.
+        float foamRing = exp(-pow((r - 0.46) * 3.1, 2.0)) * (0.30 + 0.28 * tp.w) * tp.z;
+        touchFoamRaw += foamRing;
+        touchCrestGlow += max(collar, 0.0) * 1.25;
+        touchSwashPush += exp(-r2 * 0.42) * smoothstep(2.4, -0.4, shoreD) * tp.z * 0.36;
+      }
     }
+
+    // --- Swash Run-up & Backwash on the Curving Shoreline ---
+    // Organic scalloped swash tongues along the beach.
+    float scallop =
+      0.24 * sin(along * 0.95 + 0.4) +
+      0.13 * cos(along * 2.15 - 0.9) +
+      0.06 * sin(along * 4.10 + 1.7);
+
+    // Two overlapping swash pulses driven by the 4-wave cycle + big/small set rhythm.
+    float swashPhaseA = 4.0 * uPhase + frontBend * 0.92 - 0.45;
+    float swashReachA = (0.85 + 0.34 * sin(1.0 * uPhase + along * 0.18)) * swashWaveform(swashPhaseA);
+
+    float swashPhaseB = 4.0 * uPhase + frontBend * 0.85 + 2.45;
+    float swashReachB = (0.52 + 0.22 * cos(1.0 * uPhase - along * 0.22)) * swashWaveform(swashPhaseB);
+
+    float swashReach = max(swashReachA, swashReachB * 0.88);
+    // Waterline position in shoreD coordinates (negative = further up the beach!).
+    float waterlineD = 0.22 - swashReach * 1.62 + scallop * 0.52 - clamp(touchSwashPush, -0.32, 0.92);
+    float waterDepth = shoreD - waterlineD;
+
+    // Mask interactive water response smoothly across open ocean, surf, and active swash!
+    float touchWaterMask = smoothstep(-0.14, 0.22, waterDepth);
+    touchWaveH = clamp(touchWaveH, -0.65, 0.75) * touchWaterMask;
+    touchGrad *= touchWaterMask;
+    touchCrestGlow = clamp(touchCrestGlow, 0.0, 1.0) * touchWaterMask;
 
     // --- 4 Periodic Directional Wave Trains ---
     float setMod = 0.74 + 0.26 * sin(sPhase * 0.34 + 1.0 * uPhase);
@@ -229,7 +401,7 @@ const SHORELINE_FRAG = /* glsl */ `
       w2 * 0.21 * (0.35 + 0.65 * deepFade) +
       w3 * 0.14 * deepFade +
       w4 * 0.09 * deepFade +
-      ptrRipple;
+      touchWaveH;
 
     // Analytical wave slope for crisp lighting & specular glints.
     float gradAcross =
@@ -243,27 +415,8 @@ const SHORELINE_FRAG = /* glsl */ `
       dw3 * 0.16 +
       dw4 * 0.14;
 
-    vec2 worldGrad = nSea * gradAcross + tShore * gradAlong + ptrGrad;
+    vec2 worldGrad = nSea * gradAcross + tShore * gradAlong + touchGrad;
     vec3 waterNormal = normalize(vec3(-worldGrad.x, 1.0, -worldGrad.y));
-
-    // --- Swash Run-up & Backwash on the Curving Shoreline ---
-    // Organic scalloped swash tongues along the beach.
-    float scallop =
-      0.24 * sin(along * 0.95 + 0.4) +
-      0.13 * cos(along * 2.15 - 0.9) +
-      0.06 * sin(along * 4.10 + 1.7);
-
-    // Two overlapping swash pulses driven by the 4-wave cycle + big/small set rhythm.
-    float swashPhaseA = 4.0 * uPhase + frontBend * 0.92 - 0.45;
-    float swashReachA = (0.85 + 0.34 * sin(1.0 * uPhase + along * 0.18)) * swashWaveform(swashPhaseA);
-
-    float swashPhaseB = 4.0 * uPhase + frontBend * 0.85 + 2.45;
-    float swashReachB = (0.52 + 0.22 * cos(1.0 * uPhase - along * 0.22)) * swashWaveform(swashPhaseB);
-
-    float swashReach = max(swashReachA, swashReachB * 0.88);
-    // Waterline position in shoreD coordinates (negative = further up the beach!).
-    float waterlineD = 0.22 - swashReach * 1.62 + scallop * 0.52;
-    float waterDepth = shoreD - waterlineD;
 
     // High-water wet sand envelope (persists slightly above active waterline).
     float maxReachD = 0.22 - 1.32 * 1.62 + scallop * 0.42;
@@ -342,17 +495,24 @@ const SHORELINE_FRAG = /* glsl */ `
     vec3 water = mix(cShallow, cMid, smoothstep(0.08, 0.52, depthT));
     water = mix(water, cDeep, smoothstep(0.42, 0.95, depthT));
 
-    // Darken deep troughs & brighten sunlit/moonlit forward faces.
-    water *= mix(0.76, 1.18, swellShade);
+    // Darken deep troughs (and interactive wave troughs for crisp light-mode ASCII contrast).
+    float troughShade = clamp(-touchWaveH * 0.72, 0.0, 0.38);
+    water *= mix(0.76, 1.18, swellShade) * (1.0 - troughShade);
 
-    // Translucent backlit turquoise subsurface glow inside steep shoaling crests.
+    // Translucent backlit turquoise subsurface glow inside steep shoaling & interactive crests.
     float sss = pow(clamp(waveH * 1.15 - 0.15, 0.0, 1.0), 1.8) * (0.45 + 0.55 * shoalEnv);
-    water = mix(water, cCrestGlow, clamp(sss * mix(0.68, 0.56, uTheme), 0.0, 0.78));
+    float combinedGlow = clamp(
+      sss * mix(0.68, 0.56, uTheme) + touchCrestGlow * mix(0.46, 0.64, uTheme),
+      0.0,
+      0.86
+    );
+    water = mix(water, cCrestGlow, combinedGlow);
 
-    // Grazing sky reflection & crisp specular glints dancing along wave crests.
+    // Grazing sky reflection & crisp specular glints dancing along wave crests & touch ripples.
     water = mix(water, cSkyRefl, clamp(fresnel * mix(0.30, 0.34, uTheme), 0.0, 0.40));
     float spec = pow(ndh, mix(54.0, 68.0, uTheme)) * smoothstep(0.0, 1.1, waterDepth);
-    water += cSpec * min(spec * mix(0.58, 0.64, uTheme), 0.55);
+    float touchSpec = pow(ndh, mix(24.0, 28.0, uTheme)) * clamp(length(touchGrad) * 0.85, 0.0, 1.0);
+    water += cSpec * min(spec * mix(0.58, 0.64, uTheme) + touchSpec * mix(0.32, 0.56, uTheme), 0.75);
 
     // --- 3. Breaking Surf Rollers + Advancing Foam Lip + Receding Lacy Backwash ---
     // (a) Breaking wave whitecaps in the shoaling zone (shoreD ~ 0.4..3.0).
@@ -381,20 +541,29 @@ const SHORELINE_FRAG = /* glsl */ `
       (1.0 - smoothstep(-0.02, 0.12, waterDepth)) *
       0.42;
 
+    // (f) Interactive splash & churning wake foam sculpted with natural bubble lace.
+    // Soft exponential compression prevents overlapping rapid drags from clipping into flat white.
+    float compressedFoam = 1.0 - exp(-max(touchFoamRaw, 0.0) * 1.15);
+    float touchFoam =
+      compressedFoam *
+      (0.32 + 0.68 * smoothstep(0.26, 0.78, foamWeb)) *
+      touchWaterMask;
+
     float waterFoam = clamp(
       breakerLip * 0.94 +
       breakerTrail * 0.55 +
       openCaps +
       swashFrontBead * 0.96 +
-      swashLace * 0.68,
+      swashLace * 0.68 +
+      touchFoam * 0.92,
       0.0,
       1.0
     );
 
     // Apply foam onto water surface with subtle shadow under the curling lip.
-    float foamShadow = smoothstep(0.42, 0.75, breakerLip + swashFrontBead) * 0.12;
+    float foamShadow = smoothstep(0.42, 0.75, breakerLip + swashFrontBead + touchFoam * 0.45) * 0.12;
     water *= (1.0 - foamShadow);
-    water = mix(water, cFoam, waterFoam * mix(0.95, 0.86, uTheme));
+    water = mix(water, cFoam, waterFoam * mix(0.95, 0.88, uTheme));
 
     // --- 4. Composite Translucent Shallow Water & Swash Sheet Over Beach ---
     // Thin swash water becomes semi-transparent right near the edge so wet sand shows through!
@@ -413,19 +582,55 @@ const SHORELINE_FRAG = /* glsl */ `
   }
 `;
 
+export interface ShorelineSceneOptions {
+  /** Called whenever a user touch/pointer interaction emits or updates a wave. */
+  onInteraction?: () => void;
+}
+
 export interface ShorelineSceneController {
   readonly canvas: HTMLCanvasElement;
   setTheme(isDark: boolean, instant?: boolean): void;
   setReducedMotion(reduced: boolean): void;
+  hasActiveInteraction(): boolean;
   resize(): void;
   step(dtSeconds: number): void;
   render(): void;
   destroy(): void;
 }
 
+interface RippleSlot {
+  active: boolean;
+  x: number;
+  z: number;
+  age: number;
+  strength: number;
+  dirX: number;
+  dirZ: number;
+  speedNorm: number;
+  kind: number; // 0 = radial splash, 1 = directional wake
+}
+
+interface ActivePointer {
+  id: number;
+  pointerType: string;
+  x: number;
+  z: number;
+  smoothX: number;
+  smoothZ: number;
+  vx: number;
+  vz: number;
+  speedNorm: number;
+  strength: number;
+  distSinceEmit: number;
+  lastMoveMs: number;
+  lastEmitMs: number;
+  lastHoldPulseMs: number;
+}
+
 export function createShorelineScene(
   canvas: HTMLCanvasElement,
   initialDark: boolean,
+  options?: ShorelineSceneOptions,
 ): ShorelineSceneController | null {
   let renderer: WebGLRenderer;
   try {
@@ -447,13 +652,40 @@ export function createShorelineScene(
   const camera = new PerspectiveCamera(42, 16 / 9, 0.5, 100);
   camera.position.set(0, 11.4, 6.2);
   camera.lookAt(0, 0, -0.45);
+  camera.updateMatrixWorld();
+
+  const ripplesPosAgeUniform: Vector4[] = [];
+  const ripplesVelKindUniform: Vector4[] = [];
+  const rippleSlots: RippleSlot[] = [];
+  for (let i = 0; i < MAX_RIPPLES; i++) {
+    ripplesPosAgeUniform.push(new Vector4(0, 0, -1, 0));
+    ripplesVelKindUniform.push(new Vector4(0, 0, 0, 0));
+    rippleSlots.push({
+      active: false,
+      x: 0,
+      z: 0,
+      age: -1,
+      strength: 0,
+      dirX: 0,
+      dirZ: 0,
+      speedNorm: 0,
+      kind: 0,
+    });
+  }
+
+  const touchPointsUniform: Vector4[] = [];
+  for (let i = 0; i < MAX_TOUCHES; i++) {
+    touchPointsUniform.push(new Vector4(0, 0, 0, 0));
+  }
 
   const uniforms = {
     uPhase: { value: 0 },
     uTime01: { value: 0 },
     uTheme: { value: initialDark ? 1.0 : 0.0 },
-    uPointerXZ: { value: new Vector2(0, 0) },
-    uPointerStrength: { value: 0 },
+    uTouchClock: { value: 0 },
+    uRipplesPosAge: { value: ripplesPosAgeUniform },
+    uRipplesVelKind: { value: ripplesVelKindUniform },
+    uTouchPoints: { value: touchPointsUniform },
   };
 
   // Single unified coastal ocean + beach plane (96x72 -> ~7k vertices, 1 draw call).
@@ -473,14 +705,30 @@ export function createShorelineScene(
   let themeCurrent = themeTarget;
   let reducedMotion = false;
   let simTime = 2.4; // Start mid-wave-break for an immediately compelling first frame.
+  let touchClock = 0;
 
   let cssWidth = Math.max(1, window.innerWidth);
   let cssHeight = Math.max(1, window.innerHeight);
 
-  // Subtle pointer wake state.
-  let pointerTargetStrength = 0;
-  let pointerCurrentStrength = 0;
-  const pointerTargetXZ = new Vector2(0, 0);
+  // Reusable projection scratch vectors (zero per-event allocations).
+  const rayOrigin = new Vector3();
+  const rayDir = new Vector3();
+  const projectedXZ = new Vector2();
+
+  // Multi-touch active contact map + hover wake state for desktop mouse.
+  const activePointers = new Map<number, ActivePointer>();
+  let nextRippleCursor = 0;
+  let hoverLastX = 0;
+  let hoverLastZ = 0;
+  let hoverInitialized = false;
+  let hoverDistAccum = 0;
+  let hoverLastEmitMs = 0;
+  let hoverStrength = 0;
+  const hoverXZ = new Vector2(0, 0);
+
+  function notifyInteraction(): void {
+    options?.onInteraction?.();
+  }
 
   function updateCameraForAspect(aspect: number): void {
     camera.aspect = aspect;
@@ -495,6 +743,7 @@ export function createShorelineScene(
       camera.lookAt(0.2, 0, -0.45);
     }
     camera.updateProjectionMatrix();
+    camera.updateMatrixWorld();
   }
 
   function resize(): void {
@@ -502,13 +751,17 @@ export function createShorelineScene(
     cssWidth = Math.max(1, rect.width || window.innerWidth);
     cssHeight = Math.max(1, rect.height || window.innerHeight);
 
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_SOURCE_DPR);
+    const isCoarse = window.matchMedia('(pointer: coarse)').matches;
+    const dprCap = isCoarse ? MOBILE_MAX_SOURCE_DPR : MAX_SOURCE_DPR;
+    const dimCap = isCoarse ? MOBILE_MAX_SOURCE_DIM : MAX_SOURCE_DIM;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
     let targetW = Math.max(240, Math.round(cssWidth * dpr));
     let targetH = Math.max(180, Math.round(cssHeight * dpr));
 
     const longSide = Math.max(targetW, targetH);
-    if (longSide > MAX_SOURCE_DIM) {
-      const scale = MAX_SOURCE_DIM / longSide;
+    if (longSide > dimCap) {
+      const scale = dimCap / longSide;
       targetW = Math.max(240, Math.round(targetW * scale));
       targetH = Math.max(180, Math.round(targetH * scale));
     }
@@ -518,20 +771,251 @@ export function createShorelineScene(
     updateCameraForAspect(cssWidth / cssHeight);
   }
 
+  function projectClientToWaterXZ(clientX: number, clientY: number, out: Vector2): boolean {
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(rect.width || cssWidth, 1);
+    const h = Math.max(rect.height || cssHeight, 1);
+    const ndcX = ((clientX - rect.left) / w) * 2 - 1;
+    const ndcY = -((clientY - rect.top) / h) * 2 + 1;
+
+    rayOrigin.setFromMatrixPosition(camera.matrixWorld);
+    rayDir.set(ndcX, ndcY, 0.5).unproject(camera).sub(rayOrigin).normalize();
+
+    if (Math.abs(rayDir.y) < 1e-4) return false;
+    const t = (0.05 - rayOrigin.y) / rayDir.y;
+    if (t <= 0 || t > 90) return false;
+
+    out.set(rayOrigin.x + rayDir.x * t, rayOrigin.z + rayDir.z * t);
+    return true;
+  }
+
+  function isOnGlassPanel(target: EventTarget | null): boolean {
+    return target instanceof Element && target.closest('.glass-panel') !== null;
+  }
+
+  function spawnRipple(
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    speedNorm: number,
+    strength: number,
+    kind: number,
+  ): void {
+    const gain = reducedMotion ? 0.45 : 1.0;
+    const finalStrength = Math.min(1.45, Math.max(0, strength * gain));
+    if (finalStrength <= 0.01) return;
+
+    // Prefer an inactive slot first, else recycle the oldest active slot.
+    let slotIdx = -1;
+    let oldestIdx = nextRippleCursor;
+    let oldestAge = -1;
+    for (let i = 0; i < MAX_RIPPLES; i++) {
+      const idx = (nextRippleCursor + i) % MAX_RIPPLES;
+      const s = rippleSlots[idx];
+      if (!s.active) {
+        slotIdx = idx;
+        break;
+      }
+      if (s.age > oldestAge) {
+        oldestAge = s.age;
+        oldestIdx = idx;
+      }
+    }
+    if (slotIdx < 0) slotIdx = oldestIdx;
+    nextRippleCursor = (slotIdx + 1) % MAX_RIPPLES;
+
+    const slot = rippleSlots[slotIdx];
+    slot.active = true;
+    slot.x = x;
+    slot.z = z;
+    slot.age = 0.012; // Non-zero initial age so the very first rendered frame shows crisp onset.
+    slot.strength = finalStrength;
+    slot.dirX = dirX;
+    slot.dirZ = dirZ;
+    slot.speedNorm = Math.min(1, Math.max(0, speedNorm));
+    slot.kind = kind;
+  }
+
+  function onPointerDown(e: PointerEvent): void {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (isOnGlassPanel(e.target)) return;
+    if (!projectClientToWaterXZ(e.clientX, e.clientY, projectedXZ)) return;
+
+    const now = performance.now();
+    const isTouch = e.pointerType === 'touch' || e.pointerType === 'pen';
+    const strength = isTouch ? 1.18 : 1.0;
+
+    activePointers.set(e.pointerId, {
+      id: e.pointerId,
+      pointerType: e.pointerType,
+      x: projectedXZ.x,
+      z: projectedXZ.y,
+      smoothX: projectedXZ.x,
+      smoothZ: projectedXZ.y,
+      vx: 0,
+      vz: 0,
+      speedNorm: 0,
+      strength: isTouch ? 1.0 : 0.85,
+      distSinceEmit: 0,
+      lastMoveMs: now,
+      lastEmitMs: now,
+      lastHoldPulseMs: now,
+    });
+
+    spawnRipple(projectedXZ.x, projectedXZ.y, 0, 0, 0, strength, 0);
+    notifyInteraction();
+  }
+
   function onPointerMove(e: PointerEvent): void {
-    const nx = (e.clientX / Math.max(cssWidth, 1)) * 2 - 1;
-    const ny = (e.clientY / Math.max(cssHeight, 1)) * 2 - 1;
-    // Approximate ground-plane projection for lightweight ripple feedback.
-    pointerTargetXZ.set(nx * 6.8, ny * 4.8);
-    pointerTargetStrength = 0.85;
+    const active = activePointers.get(e.pointerId);
+    const now = performance.now();
+
+    if (active) {
+      if (!projectClientToWaterXZ(e.clientX, e.clientY, projectedXZ)) return;
+
+      const dx = projectedXZ.x - active.x;
+      const dz = projectedXZ.y - active.z;
+      const dist = Math.hypot(dx, dz);
+      const dtSec = Math.max((now - active.lastMoveMs) * 0.001, 0.008);
+
+      active.x = projectedXZ.x;
+      active.z = projectedXZ.y;
+      active.lastMoveMs = now;
+
+      if (dist > 0.01) {
+        const instVx = dx / dtSec;
+        const instVz = dz / dtSec;
+        active.vx = active.vx * 0.45 + instVx * 0.55;
+        active.vz = active.vz * 0.45 + instVz * 0.55;
+        const speed = Math.hypot(active.vx, active.vz);
+        active.speedNorm = Math.min(1, speed / 9.0);
+        active.distSinceEmit += dist;
+
+        const dirX = dx / dist;
+        const dirZ = dz / dist;
+        if (
+          active.distSinceEmit >= 0.72 ||
+          (now - active.lastEmitMs >= 85 && dist >= 0.18)
+        ) {
+          const wakeStrength = 0.72 + active.speedNorm * 0.38;
+          spawnRipple(
+            projectedXZ.x,
+            projectedXZ.y,
+            dirX,
+            dirZ,
+            active.speedNorm,
+            wakeStrength,
+            1,
+          );
+          active.distSinceEmit = 0;
+          active.lastEmitMs = now;
+          active.lastHoldPulseMs = now;
+        }
+      }
+      notifyInteraction();
+      return;
+    }
+
+    // Subtle open-water wake for desktop mouse hover (never triggered for touch).
+    if (e.pointerType !== 'mouse') return;
+    if (isOnGlassPanel(e.target)) {
+      hoverStrength = 0;
+      hoverInitialized = false;
+      return;
+    }
+    if (!projectClientToWaterXZ(e.clientX, e.clientY, projectedXZ)) return;
+
+    hoverXZ.copy(projectedXZ);
+    hoverStrength = 0.55;
+
+    if (!hoverInitialized) {
+      hoverInitialized = true;
+      hoverLastX = projectedXZ.x;
+      hoverLastZ = projectedXZ.y;
+      hoverDistAccum = 0;
+      hoverLastEmitMs = now;
+      return;
+    }
+
+    const dx = projectedXZ.x - hoverLastX;
+    const dz = projectedXZ.y - hoverLastZ;
+    const dist = Math.hypot(dx, dz);
+    hoverLastX = projectedXZ.x;
+    hoverLastZ = projectedXZ.y;
+    hoverDistAccum += dist;
+
+    if (dist > 0.02 && (hoverDistAccum >= 0.95 || now - hoverLastEmitMs >= 140)) {
+      const dirX = dx / dist;
+      const dirZ = dz / dist;
+      spawnRipple(projectedXZ.x, projectedXZ.y, dirX, dirZ, 0.45, 0.58, 1);
+      hoverDistAccum = 0;
+      hoverLastEmitMs = now;
+      notifyInteraction();
+    }
+  }
+
+  function onPointerUp(e: PointerEvent): void {
+    const active = activePointers.get(e.pointerId);
+    if (!active) return;
+
+    // Emit a lively trailing flick wave when lifting a fast-moving finger.
+    const speed = Math.hypot(active.vx, active.vz);
+    if (speed > 3.2 && performance.now() - active.lastMoveMs < 110) {
+      const dirX = active.vx / speed;
+      const dirZ = active.vz / speed;
+      spawnRipple(
+        active.x,
+        active.z,
+        dirX,
+        dirZ,
+        Math.min(1, speed / 9.0),
+        0.95,
+        1,
+      );
+      notifyInteraction();
+    }
+
+    activePointers.delete(e.pointerId);
   }
 
   function onPointerLeave(): void {
-    pointerTargetStrength = 0;
+    hoverStrength = 0;
+    hoverInitialized = false;
   }
 
+  function clearActivePointers(): void {
+    activePointers.clear();
+    hoverStrength = 0;
+    hoverInitialized = false;
+  }
+
+  function onVisibilityChange(): void {
+    if (document.hidden) {
+      clearActivePointers();
+    }
+  }
+
+  function onContextLost(e: Event): void {
+    e.preventDefault();
+  }
+
+  function hasActiveInteraction(): boolean {
+    if (activePointers.size > 0 || hoverStrength > 0.02) return true;
+    for (let i = 0; i < MAX_RIPPLES; i++) {
+      if (rippleSlots[i].active) return true;
+    }
+    return false;
+  }
+
+  window.addEventListener('pointerdown', onPointerDown, { passive: true });
   window.addEventListener('pointermove', onPointerMove, { passive: true });
+  window.addEventListener('pointerup', onPointerUp, { passive: true });
+  window.addEventListener('pointercancel', onPointerUp, { passive: true });
   window.addEventListener('pointerleave', onPointerLeave, { passive: true });
+  window.addEventListener('blur', clearActivePointers);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  canvas.addEventListener('webglcontextlost', onContextLost);
 
   resize();
 
@@ -547,14 +1031,18 @@ export function createShorelineScene(
     setReducedMotion(reduced: boolean): void {
       reducedMotion = reduced;
     },
+    hasActiveInteraction,
     resize,
     step(dtSeconds: number): void {
-      const dt = Math.min(Math.max(dtSeconds, 0), 0.05);
-      simTime = (simTime + dt * (reducedMotion ? 0.25 : 1.0)) % LOOP_DURATION_SEC;
+      const dt = Math.min(Math.max(dtSeconds, 0), 0.12);
+      const motionScale = reducedMotion ? 0.25 : 1.0;
+      simTime = (simTime + dt * motionScale) % LOOP_DURATION_SEC;
+      touchClock = (touchClock + dt * (reducedMotion ? 0.45 : 1.0)) % (Math.PI * 2000);
 
       const t01 = simTime / LOOP_DURATION_SEC;
       uniforms.uTime01.value = t01;
       uniforms.uPhase.value = t01 * Math.PI * 2;
+      uniforms.uTouchClock.value = touchClock;
 
       const themeRate = 1.0 - Math.exp(-dt * 6.5);
       themeCurrent += (themeTarget - themeCurrent) * themeRate;
@@ -563,18 +1051,92 @@ export function createShorelineScene(
       }
       uniforms.uTheme.value = themeCurrent;
 
-      const ptrRate = 1.0 - Math.exp(-dt * 7.0);
-      uniforms.uPointerXZ.value.lerp(pointerTargetXZ, ptrRate);
-      pointerCurrentStrength += (pointerTargetStrength - pointerCurrentStrength) * (1.0 - Math.exp(-dt * 3.5));
-      pointerTargetStrength *= Math.exp(-dt * 2.2);
-      uniforms.uPointerStrength.value = pointerCurrentStrength;
+      // Step active ripples and sync GPU uniform arrays.
+      const rippleDt = dt * (reducedMotion ? 0.75 : 1.0);
+      for (let i = 0; i < MAX_RIPPLES; i++) {
+        const s = rippleSlots[i];
+        if (!s.active) {
+          ripplesPosAgeUniform[i].set(0, 0, -1, 0);
+          continue;
+        }
+        s.age += rippleDt;
+        if (s.age >= RIPPLE_MAX_AGE_SEC) {
+          s.active = false;
+          s.age = -1;
+          s.strength = 0;
+          ripplesPosAgeUniform[i].set(0, 0, -1, 0);
+          continue;
+        }
+        ripplesPosAgeUniform[i].set(s.x, s.z, s.age, s.strength);
+        ripplesVelKindUniform[i].set(s.dirX, s.dirZ, s.speedNorm, s.kind);
+      }
+
+      // Update live multi-touch finger contacts + gentle stationary hold rings.
+      const now = performance.now();
+      const followRate = 1.0 - Math.exp(-dt * 18.0);
+      const speedDecay = Math.exp(-dt * 7.5);
+      let touchIdx = 0;
+
+      for (const ptr of activePointers.values()) {
+        ptr.smoothX += (ptr.x - ptr.smoothX) * followRate;
+        ptr.smoothZ += (ptr.z - ptr.smoothZ) * followRate;
+        ptr.vx *= speedDecay;
+        ptr.vz *= speedDecay;
+        ptr.speedNorm *= speedDecay;
+
+        // While holding a finger submerged in the water, emit gentle radiating ripples.
+        if (
+          !reducedMotion &&
+          now - ptr.lastMoveMs > 280 &&
+          now - ptr.lastHoldPulseMs >= 580
+        ) {
+          spawnRipple(ptr.smoothX, ptr.smoothZ, 0, 0, 0, 0.72, 0);
+          ptr.lastHoldPulseMs = now;
+        }
+
+        if (touchIdx < MAX_TOUCHES) {
+          const gain = reducedMotion ? 0.45 : 1.0;
+          touchPointsUniform[touchIdx].set(
+            ptr.smoothX,
+            ptr.smoothZ,
+            ptr.strength * gain,
+            ptr.speedNorm,
+          );
+          touchIdx++;
+        }
+      }
+
+      // If no active touch occupies the last slot, feed gentle desktop hover contact.
+      hoverStrength *= Math.exp(-dt * 3.8);
+      if (hoverStrength < 0.005) hoverStrength = 0;
+      if (touchIdx < MAX_TOUCHES && hoverStrength > 0.005) {
+        const gain = reducedMotion ? 0.4 : 1.0;
+        touchPointsUniform[touchIdx].set(
+          hoverXZ.x,
+          hoverXZ.y,
+          hoverStrength * gain,
+          0.25,
+        );
+        touchIdx++;
+      }
+
+      for (let i = touchIdx; i < MAX_TOUCHES; i++) {
+        touchPointsUniform[i].set(0, 0, 0, 0);
+      }
     },
     render(): void {
       renderer.render(scene, camera);
     },
     destroy(): void {
+      window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
       window.removeEventListener('pointerleave', onPointerLeave);
+      window.removeEventListener('blur', clearActivePointers);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      canvas.removeEventListener('webglcontextlost', onContextLost);
+      activePointers.clear();
       geometry.dispose();
       material.dispose();
       renderer.dispose();

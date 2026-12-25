@@ -44,8 +44,11 @@ export interface EffectLayerOptions {
 }
 
 const SAMPLE_LONG_SIDE = 480;
+const MOBILE_SAMPLE_LONG_SIDE = 360;
 const MAX_DPR = 2.0;
+const MOBILE_MAX_DPR = 1.5;
 const MAX_CANVAS_DIM = 2880;
+const MOBILE_MAX_CANVAS_DIM = 1920;
 const CROSSFADE_MS = 150;
 const IMAGE_DEBOUNCE_MS = 72;
 const MONO_FONT_FAMILY =
@@ -681,6 +684,7 @@ export class EffectLayer {
     this.measureCtx = mCtx;
 
     this.initRenderer();
+    this.canvas.addEventListener('webglcontextlost', this.handleContextLost);
     this.syncLayout();
     this.bindObservers();
 
@@ -889,6 +893,14 @@ export class EffectLayer {
     this.renderFrame();
   };
 
+  private isCoarsePointer(): boolean {
+    return window.matchMedia('(pointer: coarse)').matches;
+  }
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+  };
+
   syncLayout(): void {
     const rect = this.source.getBoundingClientRect();
     const style = window.getComputedStyle(this.source);
@@ -909,14 +921,17 @@ export class EffectLayer {
       this.canvas.style.borderRadius = style.borderRadius;
     }
 
-    // Cap DPR at 1.6x and physical canvas dimensions at 2048x2048.
-    const baseDpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    const isMobile = this.isCoarsePointer();
+    const dprCap = isMobile ? MOBILE_MAX_DPR : MAX_DPR;
+    const dimCap = isMobile ? MOBILE_MAX_CANVAS_DIM : MAX_CANVAS_DIM;
+
+    const baseDpr = Math.min(window.devicePixelRatio || 1, dprCap);
     let w = Math.max(1, Math.round(this.boxWidth * baseDpr));
     let h = Math.max(1, Math.round(this.boxHeight * baseDpr));
     let effDpr = baseDpr;
     const maxDim = Math.max(w, h);
-    if (maxDim > MAX_CANVAS_DIM) {
-      const s = MAX_CANVAS_DIM / maxDim;
+    if (maxDim > dimCap) {
+      const s = dimCap / maxDim;
       w = Math.max(1, Math.round(w * s));
       h = Math.max(1, Math.round(h * s));
       effDpr = baseDpr * s;
@@ -969,7 +984,7 @@ export class EffectLayer {
   }
 
   step(dtSeconds: number): void {
-    const dt = clamp(dtSeconds, 0, 0.05);
+    const dt = clamp(dtSeconds, 0, 0.12);
     const rate = 1 - Math.exp(-dt * 6.8);
     this.glassThemeCurrent += (this.glassThemeTarget - this.glassThemeCurrent) * rate;
     if (Math.abs(this.glassThemeCurrent - this.glassThemeTarget) < 0.0005) {
@@ -1139,8 +1154,11 @@ export class EffectLayer {
     }
 
     const longBox = Math.max(this.boxWidth, this.boxHeight, 1);
-    const sw = Math.max(16, Math.round((this.boxWidth / longBox) * SAMPLE_LONG_SIDE));
-    const sh = Math.max(16, Math.round((this.boxHeight / longBox) * SAMPLE_LONG_SIDE));
+    const sampleLongSide = this.isCoarsePointer()
+      ? MOBILE_SAMPLE_LONG_SIDE
+      : SAMPLE_LONG_SIDE;
+    const sw = Math.max(16, Math.round((this.boxWidth / longBox) * sampleLongSide));
+    const sh = Math.max(16, Math.round((this.boxHeight / longBox) * sampleLongSide));
 
     if (this.samplingCanvas.width !== sw || this.samplingCanvas.height !== sh) {
       this.samplingCanvas.width = sw;
@@ -1699,6 +1717,7 @@ export class EffectLayer {
 
     this.resizeObserver?.disconnect();
     this.intersectionObserver?.disconnect();
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
 
     if (this.glBackend) {
       const b = this.glBackend;
