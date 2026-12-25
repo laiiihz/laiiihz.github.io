@@ -1,0 +1,23 @@
+{
+  "name": "laiiihz-home",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "astro": "astro",
+    "check": "astro check"
+  },
+  "dependencies": {
+    "@fontsource/syne": "^5.2.5",
+    "astro": "^5.7.0",
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.4",
+    "@types/three": "^0.188.0",
+    "typescript": "^5.8.0"
+  }
+}

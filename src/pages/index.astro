@@ -1,0 +1,258 @@
+---
+import '@fontsource/syne/800.css';
+import '../styles/global.css';
+---
+
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#1e6e99" id="meta-theme-color" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>laiiihz</title>
+    <script is:inline>
+      (() => {
+        const key = 'laiiihz-theme';
+        let theme = 'light';
+        try {
+          const saved = localStorage.getItem(key);
+          if (saved === 'light' || saved === 'dark') {
+            theme = saved;
+          } else if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            theme = 'dark';
+          }
+        } catch (_) {
+          if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            theme = 'dark';
+          }
+        }
+        document.documentElement.dataset.theme = theme;
+        const meta = document.getElementById('meta-theme-color');
+        if (meta) {
+          meta.setAttribute('content', theme === 'dark' ? '#071426' : '#1e6e99');
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <canvas class="ocean-canvas" id="ocean-canvas" aria-hidden="true"></canvas>
+    <canvas class="effect-canvas" id="effect-canvas" aria-hidden="true"></canvas>
+
+    <main class="viewport-stage">
+      <aside class="glass-panel" id="glass-panel" aria-label="laiiihz">
+        <header class="panel-header">
+          <div class="theme-toggle" role="group" aria-label="Switch color theme">
+            <span class="theme-toggle-thumb" aria-hidden="true"></span>
+            <button
+              type="button"
+              class="theme-btn"
+              data-set-theme="light"
+              aria-label="Light theme"
+              aria-pressed="true"
+              title="Light"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4.2" />
+                <path d="M12 2.5v2.2M12 19.3v2.2M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2.5 12h2.2M19.3 12h2.2M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="theme-btn"
+              data-set-theme="dark"
+              aria-label="Dark theme"
+              aria-pressed="false"
+              title="Dark"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20.2 14.8A8.4 8.4 0 0 1 9.2 3.8a8.5 8.5 0 1 0 11 11Z" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="brand-wrap" id="brand-wrap">
+          <h1 class="brand-name" id="brand-name" aria-label="laiiihz">
+            {'laiiihz'.split('').map((char) => (
+              <span class="brand-char" aria-hidden="true">{char}</span>
+            ))}
+          </h1>
+        </div>
+      </aside>
+    </main>
+
+    <script>
+      import { createShorelineScene } from '../scripts/shorelineScene';
+      import { EffectLayer } from '../scripts/effectLayer';
+      import { createBrandStretchController } from '../scripts/brandStretch';
+      import type { EffectSettings } from '../scripts/effectTypes';
+
+      const STORAGE_KEY = 'laiiihz-theme';
+      const root = document.documentElement;
+      const metaTheme = document.getElementById('meta-theme-color');
+      const oceanCanvas = document.getElementById('ocean-canvas') as HTMLCanvasElement | null;
+      const effectCanvas = document.getElementById('effect-canvas') as HTMLCanvasElement | null;
+      const glassPanel = document.getElementById('glass-panel');
+      const brandWrap = document.getElementById('brand-wrap');
+      const brandName = document.getElementById('brand-name');
+      const buttons = Array.from(
+        document.querySelectorAll<HTMLButtonElement>('[data-set-theme]'),
+      );
+
+      let currentTheme: 'light' | 'dark' =
+        root.dataset.theme === 'dark' ? 'dark' : 'light';
+
+      // Curated ASCII aesthetic:
+      // - Light mode: luminous daylight veil (mask 86) + crisp dark-ink ocean & sand ASCII (shadows)
+      // - Dark mode: deep nocturnal veil (mask 84) + glowing moonlit wave-crest & surf ASCII (highlights)
+      const effectSettings: EffectSettings = {
+        filter: 'ascii',
+        mask: currentTheme === 'dark' ? 84 : 86,
+        palette: 'original',
+        inkTone: currentTheme === 'dark' ? 'highlights' : 'shadows',
+        strength: 100,
+        size: 37,
+        spacing: 0,
+      };
+
+      const shoreline = oceanCanvas
+        ? createShorelineScene(oceanCanvas, currentTheme === 'dark')
+        : null;
+
+      const effectLayer =
+        oceanCanvas && effectCanvas
+          ? new EffectLayer({
+              source: oceanCanvas,
+              overlayCanvas: effectCanvas,
+              glassPanel,
+              settings: effectSettings,
+              isDarkPage: currentTheme === 'dark',
+              externalLoop: true,
+            })
+          : null;
+
+      if (effectLayer?.hasGlassShader) {
+        root.dataset.glassShader = 'webgl';
+      }
+
+      const brandStretch =
+        brandWrap && brandName
+          ? createBrandStretchController(brandWrap, brandName)
+          : null;
+
+      const reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      shoreline?.setReducedMotion(reducedMotionMq.matches);
+      brandStretch?.setReducedMotion(reducedMotionMq.matches);
+      reducedMotionMq.addEventListener('change', (e) => {
+        shoreline?.setReducedMotion(e.matches);
+        brandStretch?.setReducedMotion(e.matches);
+      });
+
+      function applyTheme(next: 'light' | 'dark', persist: boolean): void {
+        currentTheme = next;
+        root.dataset.theme = next;
+        if (metaTheme) {
+          metaTheme.setAttribute('content', next === 'dark' ? '#071426' : '#1e6e99');
+        }
+        for (const btn of buttons) {
+          btn.setAttribute('aria-pressed', String(btn.dataset.setTheme === next));
+        }
+
+        const isDark = next === 'dark';
+        effectSettings.mask = isDark ? 84 : 86;
+        effectSettings.inkTone = isDark ? 'highlights' : 'shadows';
+
+        shoreline?.setTheme(isDark);
+        effectLayer?.setTheme(isDark);
+
+        if (persist) {
+          try {
+            localStorage.setItem(STORAGE_KEY, next);
+          } catch (_) {
+            // Ignore private-browsing storage restrictions.
+          }
+        }
+      }
+
+      applyTheme(currentTheme, false);
+
+      for (const btn of buttons) {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.setTheme === 'dark' ? 'dark' : 'light';
+          if (target !== currentTheme) {
+            applyTheme(target, true);
+          }
+        });
+      }
+
+      const colorSchemeMq = window.matchMedia('(prefers-color-scheme: dark)');
+      colorSchemeMq.addEventListener('change', (e) => {
+        try {
+          if (localStorage.getItem(STORAGE_KEY)) return;
+        } catch (_) {
+          // Proceed with system theme update.
+        }
+        applyTheme(e.matches ? 'dark' : 'light', false);
+      });
+
+      // Single unified 60fps loop synchronizing Three.js shoreline + ASCII EffectLayer.
+      let rafId = 0;
+      let lastMs = performance.now();
+
+      function tick(nowMs: number): void {
+        rafId = window.requestAnimationFrame(tick);
+        const dt = Math.min(Math.max((nowMs - lastMs) * 0.001, 0.001), 0.05);
+        lastMs = nowMs;
+
+        if (shoreline) {
+          shoreline.step(dt);
+          shoreline.render();
+        }
+        if (effectLayer) {
+          effectLayer.step(dt);
+          effectLayer.renderFrame();
+        }
+        brandStretch?.step(dt);
+      }
+
+      function onResize(): void {
+        shoreline?.resize();
+        effectLayer?.syncLayout();
+        brandStretch?.resize();
+      }
+
+      function onVisibilityChange(): void {
+        if (document.hidden) {
+          if (rafId) {
+            window.cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
+        } else if (!rafId) {
+          lastMs = performance.now();
+          rafId = window.requestAnimationFrame(tick);
+        }
+      }
+
+      window.addEventListener('resize', onResize, { passive: true });
+      document.addEventListener('visibilitychange', onVisibilityChange);
+
+      if (shoreline) {
+        shoreline.step(0);
+        shoreline.render();
+      }
+      effectLayer?.renderFrame();
+      rafId = window.requestAnimationFrame(tick);
+
+      window.addEventListener('pagehide', () => {
+        if (rafId) window.cancelAnimationFrame(rafId);
+        window.removeEventListener('resize', onResize);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        brandStretch?.destroy();
+        effectLayer?.destroy();
+        shoreline?.destroy();
+        delete root.dataset.glassShader;
+      });
+    </script>
+  </body>
+</html>
